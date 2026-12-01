@@ -1,6 +1,7 @@
 package landlock
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -16,7 +17,7 @@ import (
 )
 
 func TestFsRules_SystemPathsPresent(t *testing.T) {
-	rules, err := fsRules(context.Background(), sandbox.Policy{}, discardLogger())
+	rules, err := fsRules(context.Background(), sandbox.Policy{}, abiWithoutRefer, discardLogger())
 	assert.NoError(t, err)
 
 	strs := rulesStr(rules)
@@ -46,7 +47,7 @@ func TestFsRules_WorkdirPresent(t *testing.T) {
 		return
 	}
 
-	rules, err := fsRules(context.Background(), sandbox.Policy{}, discardLogger())
+	rules, err := fsRules(context.Background(), sandbox.Policy{}, abiWithoutRefer, discardLogger())
 	assert.NoError(t, err)
 	if err != nil {
 		return
@@ -62,7 +63,7 @@ func TestFsRules_PolicyROPathsIncluded(t *testing.T) {
 		Filesystem: sandbox.Filesystem{
 			ROPaths: []string{"/tmp"},
 		},
-	}, discardLogger())
+	}, abiWithoutRefer, discardLogger())
 	assert.NoError(t, err)
 	if err != nil {
 		return
@@ -77,7 +78,7 @@ func TestFsRules_PolicyRWPathsIncluded(t *testing.T) {
 		Filesystem: sandbox.Filesystem{
 			RWPaths: []string{"/tmp"},
 		},
-	}, discardLogger())
+	}, abiWithoutRefer, discardLogger())
 	assert.NoError(t, err)
 	if err != nil {
 		return
@@ -100,7 +101,7 @@ func TestFsRules_HomeDirReadDir(t *testing.T) {
 		Filesystem: sandbox.Filesystem{
 			Home: &sandbox.Home{},
 		},
-	}, discardLogger())
+	}, abiWithoutRefer, discardLogger())
 	assert.NoError(t, err)
 	if err != nil {
 		return
@@ -115,7 +116,7 @@ func TestFsRules_FullDiskReadAccess(t *testing.T) {
 		Filesystem: sandbox.Filesystem{
 			FullDiskReadAccess: true,
 		},
-	}, discardLogger())
+	}, abiWithoutRefer, discardLogger())
 	assert.NoError(t, err)
 	if err != nil {
 		return
@@ -132,7 +133,7 @@ func TestFsRules_NonExistentPathSkipped(t *testing.T) {
 		Filesystem: sandbox.Filesystem{
 			ROPaths: []string{ghost},
 		},
-	}, discardLogger())
+	}, abiWithoutRefer, discardLogger())
 	assert.NoError(t, err)
 	if err != nil {
 		return
@@ -141,6 +142,84 @@ func TestFsRules_NonExistentPathSkipped(t *testing.T) {
 	strs := rulesStr(rules)
 	assert.False(t, containsPath(strs, ghost), "non-existent path should be skipped")
 }
+
+func TestFsRules_RWDirReferOnReferABI(t *testing.T) {
+	rules, err := fsRules(context.Background(), sandbox.Policy{
+		Filesystem: sandbox.Filesystem{
+			RWPaths: []string{"/tmp"},
+		},
+	}, referABI, discardLogger())
+	assert.NoError(t, err)
+	if err != nil {
+		return
+	}
+
+	strs := rulesStr(rules)
+	assert.True(t, containsPath(strs, "/tmp"), "expected rule for policy RW path /tmp")
+	assert.True(t, containsReferRule(strs, "/tmp"), "expected refer right on RW dir rule for /tmp")
+}
+
+func TestFsRules_RWDirNoReferOnABIBeforeRefer(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	rules, err := fsRules(context.Background(), sandbox.Policy{
+		Filesystem: sandbox.Filesystem{
+			RWPaths: []string{"/tmp"},
+		},
+	}, abiWithoutRefer, logger)
+	assert.NoError(t, err)
+	if err != nil {
+		return
+	}
+
+	strs := rulesStr(rules)
+	assert.True(t, containsPath(strs, "/tmp"), "expected rule for policy RW path /tmp")
+	assert.False(t, containsReferRule(strs, "/tmp"), "refer right must not be granted on kernels without REFER support")
+	assert.Contains(t, logBuf.String(), "refer", "expected debug log about unsupported refer right")
+}
+
+func TestFsRules_RWDirReferOnReferABINotLogged(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	rules, err := fsRules(context.Background(), sandbox.Policy{
+		Filesystem: sandbox.Filesystem{
+			RWPaths: []string{"/tmp"},
+		},
+	}, referABI, logger)
+	assert.NoError(t, err)
+	if err != nil {
+		return
+	}
+
+	assert.True(t, containsReferRule(rulesStr(rules), "/tmp"), "expected refer right on RW dir rule for /tmp")
+	assert.Empty(t, logBuf.String(), "no refer debug log expected when refer is granted")
+}
+
+func TestFsRules_RODirNoRefer(t *testing.T) {
+	// /usr is a system RO path, present on any Linux/macOS machine and
+	// never added to RW paths.
+	rules, err := fsRules(context.Background(), sandbox.Policy{
+		Filesystem: sandbox.Filesystem{
+			ROPaths: []string{"/usr"},
+		},
+	}, referABI, discardLogger())
+	assert.NoError(t, err)
+	if err != nil {
+		return
+	}
+
+	strs := rulesStr(rules)
+	assert.True(t, containsPath(strs, "/usr"), "expected rule for policy RO path /usr")
+	assert.False(t, containsReferRule(strs, "/usr"), "refer right must not be granted on RO dirs")
+}
+
+// referABI is the minimal Landlock ABI version which supports the refer right.
+const referABI = 2
+
+// abiWithoutRefer is a Landlock ABI version without refer right support.
+const abiWithoutRefer = 1
 
 func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -159,6 +238,17 @@ func rulesStr(rules []ll.FSRule) []string {
 func containsPath(strs []string, path string) bool {
 	for _, s := range strs {
 		if strings.Contains(s, path) {
+			return true
+		}
+	}
+	return false
+}
+
+// containsReferRule returns true when at least one rule grants the refer
+// access right for path.
+func containsReferRule(strs []string, path string) bool {
+	for _, s := range strs {
+		if strings.Contains(s, "refer") && strings.Contains(s, path) {
 			return true
 		}
 	}

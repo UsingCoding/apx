@@ -36,8 +36,12 @@ var (
 	}
 )
 
+// minReferABI is the minimal Landlock ABI version supporting the refer
+// access right (kernel 5.19).
+const minReferABI = 2
+
 func applyLandlock(ctx context.Context, p sandbox.Policy, logger *slog.Logger) error {
-	rules, err := fsRules(ctx, p, logger)
+	rules, err := fsRules(ctx, p, landlockABIVersion(), logger)
 	if err != nil {
 		return errors.Wrap(err, "make rules for FS")
 	}
@@ -69,7 +73,9 @@ func applyLandlock(ctx context.Context, p sandbox.Policy, logger *slog.Logger) e
 	return nil
 }
 
-func fsRules(ctx context.Context, p sandbox.Policy, logger *slog.Logger) ([]ll.FSRule, error) {
+// fsRules builds landlock FS rules for the policy.
+// abi is the kernel Landlock ABI version, it controls refer right granting.
+func fsRules(ctx context.Context, p sandbox.Policy, abi int, logger *slog.Logger) ([]ll.FSRule, error) {
 	p.Filesystem.ROPaths = append(p.Filesystem.ROPaths, systemROPaths...)
 	p.Filesystem.RWPaths = append(p.Filesystem.RWPaths, systemRWPaths...)
 
@@ -108,7 +114,7 @@ func fsRules(ctx context.Context, p sandbox.Policy, logger *slog.Logger) ([]ll.F
 		if stat != nil {
 			switch stat.IsDir() {
 			case true:
-				rules = append(rules, ll.RWDirs(p))
+				rules = append(rules, rwDirRule(ctx, p, abi, logger))
 			default:
 				rules = append(rules, ll.RWFiles(p))
 			}
@@ -127,4 +133,36 @@ func fsRules(ctx context.Context, p sandbox.Policy, logger *slog.Logger) ([]ll.F
 	}
 
 	return rules, nil
+}
+
+// landlockABIVersion returns the kernel Landlock ABI version,
+// 0 when Landlock is unavailable.
+func landlockABIVersion() int {
+	// Both linux and non-linux implementations return -1 version on error,
+	// so the version alone is enough to detect unavailability.
+	v, _ := llsyscall.LandlockGetABIVersion()
+	if v < 1 {
+		return 0
+	}
+	return v
+}
+
+// rwDirRule grants read-write access for dir, plus the refer right
+// (cross-directory rename and link) on Landlock ABI v2+ kernels.
+// On older kernels refer must not be requested: best effort mode would
+// silently drop the whole ruleset.
+func rwDirRule(ctx context.Context, dir string, abi int, logger *slog.Logger) ll.FSRule {
+	if abi >= minReferABI {
+		return ll.RWDirs(dir).WithRefer()
+	}
+
+	logger.DebugContext(
+		ctx,
+		"landlock: kernel ABI does not support refer right, cross-directory renames and links will be denied with EXDEV",
+		slog.String("dir", dir),
+		slog.Int("abi", abi),
+		slog.Int("minReferABI", minReferABI),
+	)
+
+	return ll.RWDirs(dir)
 }
